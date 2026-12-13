@@ -1,0 +1,171 @@
+name: macOS
+
+# Builds the macOS packages (port/tools/package-app) as README.md "Build" does, for x64 (Intel) and arm64 (Apple
+# silicon), and uploads them. The binary is linked with -mmacosx-version-min=12.0 (native/vendor/gpui-fast/
+# crates/gpui_apple/build.rs), so both arches run on macOS 12 Monterey and newer.
+#
+# Publishing a release stays a manual step (port/notes.md "Update feed").
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Which arch to build (both runs the matrix)
+        type: choice
+        options: [both, x64, arm64]
+        default: both
+      prerelease:
+        description: An Insiders build (quality insider, version <VERSION>-insider)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The deployment target of the app and of the VS Code native modules pnpm rebuilds for it.
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+  # The VS Code release the port reads (README.md "Build"); port/tools/vscode-src.ts resolves it.
+  VSCODE_TAG: "1.150.0"
+  VSCODE_PNPM: "pnpm@12.16.0"
+  BUN_VERSION: "1.4.5"
+  ZIG_VERSION: "0.17.1"
+  # Debug info is most of target/'s size and nothing in CI reads it.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  macos:
+    name: macos-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub's x64 macOS runner. macos-13 is the last Intel image; macos-15-intel replaces it once it retires.
+          - arch: x64
+            runner: macos-15-intel
+            zig: x86_64
+          - arch: arm64
+            runner: macos-15
+            zig: aarch64
+    # 8 GB of Rust and a fat LTO link on a shared runner.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Which arch
+        id: arch
+        run: |
+          wanted='${{ inputs.arch }}'
+          if [[ $wanted != both && $wanted != '${{ matrix.arch }}' ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Toolchain
+        if: steps.arch.outputs.skip == 'false'
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          xcrun --show-sdk-version
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.arch.outputs.skip == 'false'
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: steps.arch.outputs.skip == 'false'
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          no-cache: true
+
+      # Pinned by SHA, the action no longer reads the toolchain from its ref.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.arch.outputs.skip == 'false'
+        with:
+          toolchain: stable
+
+      - name: Zig ${{ env.ZIG_VERSION }}
+        if: steps.arch.outputs.skip == 'false'
+        # Builds libghostty-vt (libghostty-vt-sys's build.rs).
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-${{ matrix.zig }}-macos-${ZIG_VERSION}.tar.xz"
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-${{ matrix.zig }}-macos-${ZIG_VERSION}" >> "$GITHUB_PATH"
+
+      - name: cargo-gc 0.2.0
+        if: steps.arch.outputs.skip == 'false'
+        run: |
+          if ! cargo gc --version >/dev/null 2>&1; then
+            cargo install cargo-gc --version 0.2.0 --locked
+          fi
+
+      - name: Cache Rust and the VS Code tree
+        if: steps.arch.outputs.skip == 'false'
+        uses: actions/cache@v4
+        with:
+          # native/target is the slow one; upstream/ is the pnpm install and compile.
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+            upstream
+          key: ${{ runner.os }}-${{ matrix.arch }}-${{ env.VSCODE_TAG }}-${{ hashFiles('native/Cargo.lock', 'native/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-${{ env.VSCODE_TAG }}-
+
+      - name: VS Code ${{ env.VSCODE_TAG }}
+        if: steps.arch.outputs.skip == 'false'
+        run: |
+          if [[ ! -f upstream/package.json ]]; then
+            rm -rf upstream
+            git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false \
+              clone --branch "$VSCODE_TAG" --depth 1 --single-branch https://github.com/microsoft/vscode upstream
+          fi
+          cd upstream
+          npx -y "$VSCODE_PNPM" install
+          npx -y "$VSCODE_PNPM" run compile
+
+      - name: Extension host bundle
+        if: steps.arch.outputs.skip == 'false'
+        run: bun port/tools/build-exthost
+
+      - name: Build
+        if: steps.arch.outputs.skip == 'false'
+        # ARCH for package-app picks the target triple: x64 cross-compiles x86_64-apple-darwin on an arm64 runner.
+        run: |
+          cd native
+          cargo gc build --release -p app --target "${{ matrix.arch == 'x64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}"
+
+      - name: Package
+        if: steps.arch.outputs.skip == 'false'
+        env:
+          ARCH: ${{ matrix.arch }}
+          REF: ${{ github.workspace }}/upstream
+          IDENTITY: "-"
+          PRERELEASE: ${{ inputs.prerelease && '1' || '0' }}
+          OUT: ${{ github.workspace }}/out/Rustium Studio Code.app
+        run: |
+          bun port/tools/package-app
+          ls -la out
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.arch.outputs.skip == 'false'
+        with:
+          name: macos-${{ matrix.arch }}
+          path: |
+            out/*.zip
+            out/*.json
+          if-no-files-found: error
+          retention-days: 14
